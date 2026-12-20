@@ -6,7 +6,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="SKY AI AGENT")
+app = FastAPI(title="SKY AI AGENT", version="0.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -15,45 +15,132 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-API_KEY = os.getenv("OPENROUTER_API_KEY")
-MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
+GEMINI_KEY = os.getenv("GEMINI_API_KEY")
+GROQ_KEY = os.getenv("GROQ_API_KEY")
+
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
 
 class Mission(BaseModel):
     task: str
 
-async def ask_agent(role, instruction, task, context=""):
-    if not API_KEY:
-        raise HTTPException(503, "API key is not configured")
 
-    headers = {
-        "Authorization": f"Bearer {API_KEY}",
-        "Content-Type": "application/json"
-    }
+async def ask_gemini(role, instruction, task, context=""):
+    if not GEMINI_KEY:
+        raise Exception("Gemini key missing")
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/"
+        f"models/{GEMINI_MODEL}:generateContent"
+    )
 
     payload = {
-        "model": MODEL,
-        "messages": [
-            {"role": "system", "content": f"You are SKY AI {role}. {instruction}"},
-            {"role": "user", "content": f"Mission: {task}\nContext: {context}"}
-        ]
+        "systemInstruction": {
+            "parts": [{"text": f"You are SKY AI {role}. {instruction}"}]
+        },
+        "contents": [{
+            "role": "user",
+            "parts": [{
+                "text": f"Mission: {task}\nContext: {context}"
+            }]
+        }],
+        "generationConfig": {
+            "temperature": 0.4,
+            "maxOutputTokens": 2048
+        }
     }
 
     async with httpx.AsyncClient(timeout=90) as client:
         response = await client.post(
-            "https://openrouter.ai/api/v1/chat/completions",
+            url,
+            params={"key": GEMINI_KEY},
+            json=payload
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+
+
+async def ask_groq(role, instruction, task, context=""):
+    if not GROQ_KEY:
+        raise Exception("Groq key missing")
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_KEY}",
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": f"You are SKY AI {role}. {instruction}"
+            },
+            {
+                "role": "user",
+                "content": f"Mission: {task}\nContext: {context}"
+            }
+        ],
+        "temperature": 0.4,
+        "max_tokens": 2048
+    }
+
+    async with httpx.AsyncClient(timeout=90) as client:
+        response = await client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
             headers=headers,
             json=payload
         )
         response.raise_for_status()
         return response.json()["choices"][0]["message"]["content"]
 
+
+async def ask_agent(role, instruction, task, context=""):
+    errors = []
+
+    if GEMINI_KEY:
+        try:
+            result = await ask_gemini(
+                role, instruction, task, context
+            )
+            return {"provider": "Gemini", "text": result}
+        except Exception as error:
+            errors.append(f"Gemini: {type(error).__name__}")
+
+    if GROQ_KEY:
+        try:
+            result = await ask_groq(
+                role, instruction, task, context
+            )
+            return {"provider": "Groq", "text": result}
+        except Exception as error:
+            errors.append(f"Groq: {type(error).__name__}")
+
+    raise HTTPException(
+        status_code=503,
+        detail="All AI providers failed: " + ", ".join(errors)
+    )
+
+
 @app.get("/")
 async def home():
     return {"message": "SKY AI AGENT is running"}
 
+
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "key_configured": bool(API_KEY)}
+    return {
+        "ok": True,
+        "key_configured": bool(GEMINI_KEY or GROQ_KEY),
+        "providers": {
+            "gemini": bool(GEMINI_KEY),
+            "groq": bool(GROQ_KEY)
+        }
+    }
+
 
 @app.post("/api/mission")
 async def run_mission(mission: Mission):
@@ -72,33 +159,41 @@ async def run_mission(mission: Mission):
         researcher, developer = await asyncio.gather(
             ask_agent(
                 "RESEARCHER",
-                "Research the task. Clearly identify assumptions.",
+                "Research the task and identify assumptions.",
                 task,
-                commander
+                commander["text"]
             ),
             ask_agent(
                 "DEVELOPER",
-                "Create the technical solution and code if needed.",
+                "Create technical solutions and code if needed.",
                 task,
-                commander
+                commander["text"]
             )
         )
 
         auditor = await ask_agent(
             "AUDITOR",
-            "Check all work, find errors and provide improvements.",
+            "Review all work, identify errors and suggest improvements.",
             task,
-            f"Plan: {commander}\nResearch: {researcher}\nDevelopment: {developer}"
+            (
+                f"Plan: {commander['text']}\n"
+                f"Research: {researcher['text']}\n"
+                f"Development: {developer['text']}"
+            )
         )
 
         return {
             "commander": commander,
             "researcher": researcher,
             "developer": developer,
-            "auditor": auditor
+            "auditor": auditor,
+            "status": "Mission completed"
         }
 
     except HTTPException:
         raise
-    except Exception as error:
-        raise HTTPException(502, str(error))
+    except Exception:
+        raise HTTPException(
+            502,
+            "Mission failed. Check server logs."
+        )
