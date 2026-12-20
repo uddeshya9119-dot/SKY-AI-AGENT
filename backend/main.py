@@ -2,11 +2,12 @@
 import os
 import asyncio
 import httpx
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="SKY AI AGENT", version="0.2.0")
+app = FastAPI(title="SKY AI AGENT", version="0.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -16,28 +17,34 @@ app.add_middleware(
 )
 
 GEMINI_KEY = os.getenv("GEMINI_API_KEY")
-GROQ_KEY = os.getenv("GROQ_API_KEY")
-
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-
 
 class Mission(BaseModel):
     task: str
 
 
-async def ask_gemini(role, instruction, task, context=""):
+async def ask_agent(role, instruction, task, context=""):
+
     if not GEMINI_KEY:
-        raise Exception("Gemini key missing")
+        raise HTTPException(
+            503, "GEMINI_API_KEY is missing in Render"
+        )
 
     url = (
-        f"https://generativelanguage.googleapis.com/v1beta/"
-        f"models/{GEMINI_MODEL}:generateContent"
+        "https://generativelanguage.googleapis.com/"
+        f"v1beta/models/{GEMINI_MODEL}:generateContent"
     )
+
+    headers = {
+        "x-goog-api-key": GEMINI_KEY,
+        "Content-Type": "application/json"
+    }
 
     payload = {
         "systemInstruction": {
-            "parts": [{"text": f"You are SKY AI {role}. {instruction}"}]
+            "parts": [{
+                "text": f"You are SKY AI {role}. {instruction}"
+            }]
         },
         "contents": [{
             "role": "user",
@@ -52,77 +59,42 @@ async def ask_gemini(role, instruction, task, context=""):
     }
 
     async with httpx.AsyncClient(timeout=90) as client:
+
         response = await client.post(
             url,
-            params={"key": GEMINI_KEY},
-            json=payload
-        )
-        response.raise_for_status()
-        data = response.json()
-
-        return data["candidates"][0]["content"]["parts"][0]["text"]
-
-
-async def ask_groq(role, instruction, task, context=""):
-    if not GROQ_KEY:
-        raise Exception("Groq key missing")
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_KEY}",
-        "Content-Type": "application/json"
-    }
-
-    payload = {
-        "model": GROQ_MODEL,
-        "messages": [
-            {
-                "role": "system",
-                "content": f"You are SKY AI {role}. {instruction}"
-            },
-            {
-                "role": "user",
-                "content": f"Mission: {task}\nContext: {context}"
-            }
-        ],
-        "temperature": 0.4,
-        "max_tokens": 2048
-    }
-
-    async with httpx.AsyncClient(timeout=90) as client:
-        response = await client.post(
-            "https://api.groq.com/openai/v1/chat/completions",
             headers=headers,
             json=payload
         )
-        response.raise_for_status()
-        return response.json()["choices"][0]["message"]["content"]
 
+        if response.is_error:
+            try:
+                details = response.json()
+            except ValueError:
+                details = response.text[:1000]
 
-async def ask_agent(role, instruction, task, context=""):
-    errors = []
-
-    if GEMINI_KEY:
-        try:
-            result = await ask_gemini(
-                role, instruction, task, context
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "provider": "Gemini",
+                    "google_status": response.status_code,
+                    "error": details
+                }
             )
-            return {"provider": "Gemini", "text": result}
-        except Exception as error:
-            errors.append(f"Gemini: {type(error).__name__}")
 
-    if GROQ_KEY:
+        data = response.json()
+
         try:
-            result = await ask_groq(
-                role, instruction, task, context
+            answer = data["candidates"][0]["content"]["parts"][0]["text"]
+        except (KeyError, IndexError, TypeError):
+            raise HTTPException(
+                502,
+                "Gemini returned an unexpected response"
             )
-            return {"provider": "Groq", "text": result}
-        except Exception as error:
-            errors.append(f"Groq: {type(error).__name__}")
 
-    raise HTTPException(
-        status_code=503,
-        detail="All AI providers failed: " + ", ".join(errors)
-    )
+        return {
+            "provider": "Gemini",
+            "text": answer
+        }
 
 
 @app.get("/")
@@ -134,22 +106,22 @@ async def home():
 async def health():
     return {
         "ok": True,
-        "key_configured": bool(GEMINI_KEY or GROQ_KEY),
-        "providers": {
-            "gemini": bool(GEMINI_KEY),
-            "groq": bool(GROQ_KEY)
-        }
+        "key_configured": bool(GEMINI_KEY),
+        "provider": "Gemini",
+        "model": GEMINI_MODEL
     }
 
 
 @app.post("/api/mission")
 async def run_mission(mission: Mission):
+
     task = mission.task.strip()
 
     if len(task) < 3:
         raise HTTPException(400, "Please enter a mission")
 
     try:
+
         commander = await ask_agent(
             "COMMANDER",
             "Create a plan and coordinate the other agents.",
@@ -157,12 +129,14 @@ async def run_mission(mission: Mission):
         )
 
         researcher, developer = await asyncio.gather(
+
             ask_agent(
                 "RESEARCHER",
-                "Research the task and identify assumptions.",
+                "Analyze the task and provide useful research.",
                 task,
                 commander["text"]
             ),
+
             ask_agent(
                 "DEVELOPER",
                 "Create technical solutions and code if needed.",
@@ -173,7 +147,7 @@ async def run_mission(mission: Mission):
 
         auditor = await ask_agent(
             "AUDITOR",
-            "Review all work, identify errors and suggest improvements.",
+            "Review all work, find errors and suggest improvements.",
             task,
             (
                 f"Plan: {commander['text']}\n"
@@ -192,8 +166,9 @@ async def run_mission(mission: Mission):
 
     except HTTPException:
         raise
+
     except Exception:
         raise HTTPException(
             502,
-            "Mission failed. Check server logs."
+            "Mission failed. Check Render logs."
         )
